@@ -109,7 +109,9 @@ def client_env(urls: list[str], index_dir: Path, tasks: int = 2, **extra: str) -
     }
 
 
-def run_client(args: list[str], env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [str(require(CLIENT)), *args], cwd=REPO, capture_output=True, text=True, timeout=timeout, env=env,
-    )
+def run_client(args: list[str], env: dict[str, str], timeout: int = 120, wait: bool = True):
+    """The finished client (`CompletedProcess`), or with `wait=False` the running one (`Popen`)."""
+    argv, options = [str(require(CLIENT)), *args], {"cwd": REPO, "text": True, "env": env}
+    if not wait:
+        return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+    return subprocess.run(argv, capture_output=True, timeout=timeout, **options)

@@ -11,7 +11,7 @@ use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::test_util::parquet_dir;
 use genomics_interval_kernels::types::ResultMode;
 
-use support::{TASKS, local_rows, options, overlap, start_workers};
+use support::{TASKS, local_rows, merge, options, overlap, start_workers};
 
 async fn physical_plan(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
     ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap()
@@ -81,4 +81,24 @@ async fn csv_probe_is_rejected() {
         let err = run_summary(&ctx, &scenario, TASKS, std::time::Instant::now()).await.unwrap_err().to_string();
         assert!(err.contains("needs Parquet") && err.contains(&csv), "{scenario:?}: {err}");
     }
+}
+
+/// Merge: the first phase on the workers, the last one in the client with the number of input rows
+/// its partial results must count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_counts_every_input_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scenario = merge(&parquet_dir(&tmp.path().join("a"), 4_000, 1));
+    let workers = start_workers(2).await;
+    let ctx = coordinator_context(workers.urls(), options(tmp.path(), ResultMode::Count)).unwrap();
+    let plan = physical_plan(&ctx, &scenario.result_mode_sql()).await;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    check_distributed(&plan, TASKS).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let line = |node: &str| text.lines().position(|line| line.contains(node)).unwrap_or_else(|| panic!("{node}\n{text}"));
+    assert!(text.contains("FinalMergeExec: min_dist=0, strict=true, expected_rows=4000"), "{text}");
+    assert!(line("FinalMergeExec") < line("NetworkCoalesceExec"), "{text}");
+    assert!(line("NetworkCoalesceExec") < line("PartialMergeExec"), "{text}");
+    let totals = run_summary(&ctx, &scenario, TASKS, std::time::Instant::now()).await.unwrap();
+    assert_eq!(totals.summary_rows, 1);
+    assert_eq!(totals.rows, local_rows(&scenario, tmp.path()).await);
 }

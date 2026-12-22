@@ -169,6 +169,10 @@ pub fn overlap(left: &str, right: &str) -> Scenario {
     }
 }
 
+pub fn merge(table: &str) -> Scenario {
+    Scenario { op: DistOp::Merge, right: None, ..overlap(table, table) }
+}
+
 /// The number of result rows of the scenario computed in this process, without the distributed
 /// planner: the same table function in a plain bio session.
 pub async fn local_rows(scenario: &Scenario, index_dir: &Path) -> u64 {

@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SessionState, SessionStateBuilder};
-use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::SessionContext;
 use datafusion_distributed::{
     DistributedExt, DistributedGetterExt, DistributedTaskContext, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
 };
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use genomics_interval_kernels::datafusion_bio_function_ranges::{BioConfig, BioSessionExt};
-use genomics_interval_kernels::distributed::bench::{SummaryTotals, add_up_summary_rows};
+use genomics_interval_kernels::distributed::bench::{
+    Report, SummaryTotals, add_up_summary_rows, collect_result, explain_text,
+};
 use genomics_interval_kernels::distributed::bio_phys_codec::BioRangesPhysicalCodec;
 use genomics_interval_kernels::distributed::config::bio_session_config;
 use genomics_interval_kernels::distributed::dist_options::DistOptions;
@@ -26,6 +28,7 @@ use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
 use crate::handlers::{IndexRoute, desired_task_count, scale_up_leaf};
+use crate::merge_rows::ExpectMergeRows;
 use crate::plan_check::check_distributed;
 
 /// The addresses of the workers: `http://<host>:<port>`, separated by commas. Task k runs on
@@ -83,6 +86,7 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
     let tasks = config.target_partitions();
     let bio = SessionContext::new_with_bio(config).state();
     let state = SessionStateBuilder::new_from_existing(bio)
+        .with_physical_optimizer_rule(Arc::new(ExpectMergeRows))
         .with_distributed_worker_resolver(Workers(workers))
         .with_distributed_planner()
         .with_distributed_user_codec_arc(physical_codec())
@@ -161,10 +165,51 @@ pub async fn run_summary(ctx: &SessionContext, scenario: &Scenario, tasks: usize
         Ok(totals) => totals,
         Err(e) => return Err(with_dead_workers(ctx, e).await),
     };
-    if totals.summary_rows != tasks {
-        return exec_err!("{} of {tasks} tasks returned a summary row", totals.summary_rows);
+    let expected = summary_rows(scenario.op, tasks);
+    if totals.summary_rows != expected {
+        return exec_err!("{} of {expected} tasks returned a summary row", totals.summary_rows);
     }
     Ok(totals)
+}
+
+/// The summary rows of a complete query: one per task of the last phase - for merge that is one,
+/// computed in the client (its first phase is checked by `ExpectMergeRows`).
+fn summary_rows(op: DistOp, tasks: usize) -> usize {
+    if op == DistOp::Merge { 1 } else { tasks }
+}
+
+/// Runs `scenario` in result mode `full`: the whole result to the client, with `output` also into that
+/// Parquet file.
+///
+/// For tests, which compare every row: nothing here tells the result of a panicked task from a
+/// complete one.
+pub async fn run_full(
+    ctx: &SessionContext,
+    scenario: &Scenario,
+    tasks: usize,
+    t0: Instant,
+    output: Option<&str>,
+) -> Result<Report> {
+    check_parquet_inputs(scenario)?;
+    let run = async {
+        let plan = distributed_plan(ctx, &scenario.sql(), tasks).await?;
+        collect_result(execute_stream(plan, ctx.task_ctx())?, t0, scenario.op, tasks, output).await
+    };
+    match run.await {
+        Ok(report) => Ok(report),
+        Err(e) => Err(with_dead_workers(ctx, e).await),
+    }
+}
+
+/// The plan of `sql` with the metrics of its nodes, after running it (EXPLAIN ANALYZE).
+pub async fn explain_analyze(ctx: &SessionContext, scenario: &Scenario, sql: &str, tasks: usize) -> Result<String> {
+    check_parquet_inputs(scenario)?;
+    let plan = ctx.sql(&format!("EXPLAIN ANALYZE {sql}")).await?.create_physical_plan().await?;
+    match plan.children()[..] {
+        [query] => check_distributed(query, tasks)?,
+        _ => return plan_err!("EXPLAIN ANALYZE without a query: {}", plan.name()),
+    }
+    Ok(explain_text(&collect(plan, ctx.task_ctx()).await?))
 }
 
 async fn summary_totals(ctx: &SessionContext, scenario: &Scenario, tasks: usize, t0: Instant) -> Result<SummaryTotals> {
