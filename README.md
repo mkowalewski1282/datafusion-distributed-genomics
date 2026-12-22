@@ -49,13 +49,16 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
   no part of the operation in the client. datafusion-distributed returns the plan of a query it did not
   distribute unchanged, and the client would compute it alone.
 - In datafusion-distributed 5.0.0 the stream of a task that panics ends like the stream of a task that
-  finished. Every task therefore has to return its summary row, and the last phase of merge has to find
+  finished ([fixed upstream](https://github.com/datafusion-contrib/datafusion-distributed/pull/989) after
+  5.0.0). Every task therefore has to return its summary row, and the last phase of merge has to find
   every input row counted in the partial results (`src/merge_rows.rs`; the number of rows is known from
   the Parquet footers). Result mode `full` has no such check and is meant for tests.
 - A worker that is missing, does not accept its task within 60 s, dies during the query or whose task
   fails ends the query with an error (exit code 1, nothing on stdout). A worker that freezes in the middle
   of a query without dying (`SIGSTOP`, a host that disappears from the network) is not detected: the client
   waits for it.
+- After a failed query in result mode `parquet` the directory may hold the files of the tasks that had
+  finished, each of them complete; the failed task and the ones stopped with it remove theirs.
 
 ## Running
 

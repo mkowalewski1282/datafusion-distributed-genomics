@@ -2,41 +2,102 @@
 
 mod support;
 
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use datafusion::parquet::file::reader::SerializedFileReader;
 use datafusion_distributed_genomics::handlers::IndexRoute;
 use datafusion_distributed_genomics::session::{coordinator_context, coordinator_context_with, run_summary};
 use genomics_interval_kernels::test_util::parquet_dir;
-use genomics_interval_kernels::types::ResultMode;
+use genomics_interval_kernels::types::{DistOp, ResultMode};
 
-use support::{Failure, TASKS, options, overlap, start_failing_workers};
+use support::{Failure, TASKS, options, overlap, scenario, start_failing_workers};
 
-/// Overlap with the second task failing after its first batch; the error of the query.
-async fn error_of_the_query(failure: Failure) -> String {
+const MODES: [ResultMode; 2] = [ResultMode::Count, ResultMode::Parquet];
+
+/// Every operation in the two measured result modes, the second task of the stage failing after its
+/// first batch of the probe input; `check` gets the error of the query and the result directory.
+async fn with_a_failing_task(failure: Failure, check: impl AsyncFn(DistOp, ResultMode, String, &Path)) {
     let tmp = tempfile::tempdir().unwrap();
     // Several batches in every part, so that the failure comes in the middle of a part.
     let a = parquet_dir(&tmp.path().join("a"), 200_000, 1);
     let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
     let workers = start_failing_workers(2, failure).await;
-    let ctx = coordinator_context(workers.urls(), options(&tmp.path().join("index"), ResultMode::Count)).unwrap();
-    match run_summary(&ctx, &overlap(&a, &b), TASKS, Instant::now()).await {
-        Ok(totals) => panic!("the query returned {totals:?} although a task failed"),
-        Err(e) => e.to_string(),
+    for op in DistOp::ALL {
+        for mode in MODES {
+            let out = tmp.path().join(format!("{}-{}", op.as_str(), mode.as_str()));
+            std::fs::create_dir(&out).unwrap();
+            let mut options = options(&tmp.path().join("index"), mode);
+            if mode == ResultMode::Parquet {
+                options = options.with_parquet_dir(out.clone());
+            }
+            let ctx = coordinator_context(workers.urls(), options).unwrap();
+            match run_summary(&ctx, &scenario(op, &a, &b), TASKS, Instant::now()).await {
+                Ok(totals) => panic!("{op:?} {mode:?} returned {totals:?} although a task failed"),
+                Err(e) => check(op, mode, e.to_string(), &out).await,
+            }
+        }
     }
 }
 
 /// datafusion-distributed 5.0.0 ends the stream of a panicking task like the stream of a finished
-/// one; the missing summary row is what tells them apart.
+/// one. The missing summary row tells them apart, and for merge, whose summary row is computed above
+/// its last phase, the input rows its partial results do not count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panicking_task_fails_the_query() {
-    let err = error_of_the_query(Failure::Panic).await;
-    assert!(err.contains("3 of 4 tasks returned a summary row"), "{err}");
+    with_a_failing_task(Failure::Panic, async |op, mode, err, _| {
+        let expected =
+            if op == DistOp::Merge { "of 200000 input rows" } else { "3 of 4 tasks returned a summary row" };
+        assert!(err.contains(expected), "{op:?} {mode:?}: {err}");
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failing_task_fails_the_query_with_its_error() {
-    let err = error_of_the_query(Failure::Error).await;
-    assert!(err.contains("the disk of the worker is gone"), "{err}");
+    with_a_failing_task(Failure::Error, async |op, mode, err, _| {
+        assert!(err.contains("the disk of the worker is gone"), "{op:?} {mode:?}: {err}");
+    })
+    .await;
+}
+
+/// What a failed query leaves in the result directory are whole files: those of the tasks that had
+/// finished. The failed task and the ones stopped with it remove theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_parquet_task_leaves_no_partial_file() {
+    for failure in [Failure::Panic, Failure::Error] {
+        with_a_failing_task(failure, async |op, mode, _, out| {
+            if mode != ResultMode::Parquet {
+                return;
+            }
+            // The other tasks are stopped after the client has its error.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let partial = partial_files(out);
+                if partial.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{op:?} after {failure:?}: {partial:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let files = std::fs::read_dir(out).unwrap().count();
+            assert!(files < TASKS, "{op:?} after {failure:?}: the failed task left its file");
+        })
+        .await;
+    }
+}
+
+/// The files of `dir` without a readable Parquet footer.
+fn partial_files(dir: &Path) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+    files
+        .filter(|path| match File::open(path) {
+            Ok(file) => SerializedFileReader::new(file).is_err(),
+            // Removed since the directory was read.
+            Err(_) => false,
+        })
+        .collect()
 }
 
 /// A port that accepts connections and never answers (a frozen worker, another program): the query

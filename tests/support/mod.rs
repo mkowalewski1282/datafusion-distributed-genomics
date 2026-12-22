@@ -161,16 +161,16 @@ pub fn options(index_dir: &Path, mode: ResultMode) -> DistOptions {
 }
 
 pub fn overlap(left: &str, right: &str) -> Scenario {
-    Scenario {
-        op: DistOp::Overlap,
-        left: left.to_string(),
-        right: Some(right.to_string()),
-        cols: ["contig", "pos_start", "pos_end"].map(String::from),
-    }
+    scenario(DistOp::Overlap, left, right)
 }
 
 pub fn merge(table: &str) -> Scenario {
-    Scenario { op: DistOp::Merge, right: None, ..overlap(table, table) }
+    scenario(DistOp::Merge, table, table)
+}
+
+pub fn scenario(op: DistOp, left: &str, right: &str) -> Scenario {
+    let right = (op != DistOp::Merge).then(|| right.to_string());
+    Scenario { op, left: left.to_string(), right, cols: ["contig", "pos_start", "pos_end"].map(String::from) }
 }
 
 /// The number of result rows of the scenario computed in this process, without the distributed
