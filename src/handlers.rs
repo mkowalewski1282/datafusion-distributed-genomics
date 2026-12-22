@@ -1,0 +1,82 @@
+//! The decisions datafusion-distributed leaves to its user: how many tasks a stage has, which part
+//! of the input each of them reads, and on which worker it runs.
+//!
+//! The probe scan of an operation is planned in N equal row ranges (`row_range.rs` of
+//! genomics-interval-kernels, N = `BIO_TARGET_PARTITIONS`), the same split as in ballista-genomics.
+//! The stage above it gets exactly N tasks of one partition each: task k reads range k and runs on
+//! worker `k mod P`. The defaults of datafusion-distributed differ in all three: the number of
+//! tasks follows the size of the files, a task has several partitions, and the first worker is
+//! random.
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::common::{Result, exec_err, plan_err};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_distributed::{
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedLeafExec, RouteTaskEvent,
+    RouteTaskEventResponse, RouteTaskHandler, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse,
+};
+use genomics_interval_kernels::distributed::row_range::single_partition_scans;
+
+/// The probe scan of an operation split into one scan per task; `None` for a node that is not a
+/// file scan, an error for a file scan without row ranges (a CSV input: it would otherwise be
+/// planned as one task, in the client's process).
+fn probe_scans(plan: &Arc<dyn ExecutionPlan>) -> Option<Result<Vec<Arc<dyn ExecutionPlan>>>> {
+    if let Some(scans) = single_partition_scans(plan) {
+        return Some(scans);
+    }
+    let scan = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>()?;
+    Some(plan_err!(
+        "the distributed probe input needs Parquet files, got a {} scan",
+        scan.file_source().file_type()
+    ))
+}
+
+/// Exactly one task per planned part of the probe input.
+pub fn desired_task_count(event: DesiredTaskCountEvent) -> Option<Result<DesiredTaskCountEventResponse>> {
+    let tasks = match probe_scans(event.plan)? {
+        Ok(scans) => scans.len(),
+        Err(e) => return Some(Err(e)),
+    };
+    Some(match NonZeroUsize::new(tasks) {
+        Some(tasks) => Ok(DesiredTaskCountEventResponse::exact(tasks, tasks.get() as f64)),
+        None => plan_err!("the probe input has no parts"),
+    })
+}
+
+/// The scan of part k for task k.
+pub fn scale_up_leaf(event: ScaleUpLeafNodeEvent) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
+    let scans = match probe_scans(event.plan)? {
+        Ok(scans) => scans,
+        Err(e) => return Some(Err(e)),
+    };
+    if scans.len() != event.task_count {
+        return Some(plan_err!("{} tasks planned for {} parts of the probe input", event.task_count, scans.len()));
+    }
+    Some(
+        DistributedLeafExec::try_new(Arc::clone(event.plan), scans)
+            .map(|leaf| ScaleUpLeafNodeEventResponse::new(Arc::new(leaf))),
+    )
+}
+
+/// Task k runs on worker `k mod P`. One connection attempt: a worker that does not answer is an
+/// error of the query, not a reason to put its task on another worker (two tasks on one CPU would
+/// be measured as if they had one each).
+pub struct IndexRoute;
+
+#[async_trait]
+impl RouteTaskHandler for IndexRoute {
+    async fn handle(&self, event: RouteTaskEvent<'_>) -> Option<Result<RouteTaskEventResponse>> {
+        let urls = match event.worker_resolver.get_urls() {
+            Ok(urls) if urls.is_empty() => return Some(exec_err!("no workers")),
+            Ok(urls) => urls,
+            Err(e) => return Some(Err(e)),
+        };
+        let url = urls[event.task_key.task_number % urls.len()].clone();
+        Some(event.dialer.dial(url).await)
+    }
+}

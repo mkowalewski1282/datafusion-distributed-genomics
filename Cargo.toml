@@ -1,0 +1,44 @@
+[package]
+name = "datafusion_distributed_genomics"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The interval operations of polars-bio distributed with datafusion-distributed"
+repository = "https://github.com/mkowalewski1282/datafusion-distributed-genomics"
+
+[dependencies]
+# Exact versions: datafusion-distributed 6 needs DataFusion 56, while polars-bio and the kernels
+# are on DataFusion 55.2.
+datafusion-distributed = "=5.0.0"
+datafusion = "=55.2.0"
+datafusion-proto = "=55.2.0"
+# The kernels, the index, the planning, the codecs and the parts of the benchmark client, shared
+# with ballista-genomics and sail-genomics (and the vendored interval crates with their patches):
+# https://github.com/mkowalewski1282/genomics-interval-kernels
+# A local checkout is used only through an explicit `cargo --config <file>` with a `[patch]`
+# section (README of genomics-interval-kernels), never through a committed file.
+# The same rev as in [dev-dependencies] (keep both in sync).
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "982339b1f80bcdbd31fe9c4dda612f43a4feeffc", features = ["distributed"] }
+
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+# The gRPC server of a worker (the version datafusion-distributed uses).
+tonic = { version = "0.14", features = ["transport"] }
+# The log lines of a worker on stderr (dfd_task, index_build_ms), read by the benchmark harness.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+futures = "0.3"
+tempfile = "3.27"
+# Workers of the tests listen on a port the system chooses (`serve_with_incoming`).
+tokio-stream = { version = "0.1", features = ["net"] }
+# The helpers of the unit tests (random interval batches, a Parquet directory).
+# The same rev as in [dependencies] (keep both in sync).
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "982339b1f80bcdbd31fe9c4dda612f43a4feeffc", features = ["test-util", "distributed"] }
+
+# Linking DataFusion with full debug info exhausts the memory of a small development machine; the
+# tests do not need it.
+[profile.dev]
+debug = false

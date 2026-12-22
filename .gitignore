@@ -1,0 +1,10 @@
+# Rust build output
+target/
+# Index files of index mode shared (the default BIO_INDEX_DIR of a client started here)
+.bio_index/
+
+# Python caches and virtual environment
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
