@@ -45,6 +45,11 @@ DFD_WORKERS=http://127.0.0.1:9001,http://127.0.0.1:9002 BIO_TARGET_PARTITIONS=2 
 The input is a Parquet file or a directory of them (a CSV input is an error). The workers have no
 authentication and no TLS: listen on the loopback interface or in a private network.
 
+A worker that is missing, does not accept its task within 60 s, dies during the query or whose task
+fails ends the query with an error (exit code 1, nothing on stdout). A worker that freezes in the
+middle of a query without dying (`SIGSTOP`, a host that disappears from the network) is not
+detected: the client waits for it.
+
 ## Tests
 
 ```bash

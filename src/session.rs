@@ -1,15 +1,16 @@
 //! The coordinator's session, a worker, and running a query whose result stays with the tasks.
 
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use datafusion_distributed::{
-    DistributedExt, DistributedTaskContext, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
+    DistributedExt, DistributedGetterExt, DistributedTaskContext, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
 };
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use genomics_interval_kernels::datafusion_bio_function_ranges::{BioConfig, BioSessionExt};
@@ -20,6 +21,7 @@ use genomics_interval_kernels::distributed::dist_options::DistOptions;
 use genomics_interval_kernels::distributed::dist_payload::{DistOp, DistOpCodec};
 use genomics_interval_kernels::distributed::dist_udtf::DistTableFunction;
 use genomics_interval_kernels::distributed::scenario::Scenario;
+use genomics_interval_kernels::session::is_parquet_source;
 use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
@@ -70,6 +72,11 @@ impl WorkerResolver for Workers {
 /// distributed one) with the `dist_*` table functions, `workers` and the handlers of this crate.
 /// A stage has `BIO_TARGET_PARTITIONS` tasks.
 pub fn coordinator_context(workers: Vec<Url>, options: DistOptions) -> Result<SessionContext> {
+    coordinator_context_with(workers, options, IndexRoute::default())
+}
+
+/// `coordinator_context` with the given routing (its time limit).
+pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: IndexRoute) -> Result<SessionContext> {
     // As Ballista's own settings do: the parts of the probe input are the parallelism, a
     // round-robin repartition above them would only mix them.
     let config = bio_session_config().with_round_robin_repartition(false);
@@ -81,7 +88,7 @@ pub fn coordinator_context(workers: Vec<Url>, options: DistOptions) -> Result<Se
         .with_distributed_user_codec_arc(physical_codec())
         .with_distributed_desired_task_count_handler(desired_task_count)
         .with_distributed_scale_up_leaf_node_handler(scale_up_leaf)
-        .with_distributed_route_task_handler(IndexRoute)
+        .with_distributed_route_task_handler(route)
         // Only the summary rows and the partial results of merge cross the network, on one host:
         // compressing them saves nothing (ballista-genomics does not compress its shuffle either).
         .with_distributed_compression(None)?
@@ -130,24 +137,79 @@ pub async fn distributed_plan(ctx: &SessionContext, sql: &str, tasks: usize) -> 
     Ok(plan)
 }
 
+/// Every input must be Parquet: the probe input is split into row ranges of its files. Checked by the
+/// paths, before planning (a missing path is reported by the planning).
+fn check_parquet_inputs(scenario: &Scenario) -> Result<()> {
+    for input in std::iter::once(&scenario.left).chain(&scenario.right) {
+        let path = Path::new(input);
+        if path.exists() && !is_parquet_source(path) {
+            return plan_err!("a distributed operation needs Parquet files, got {input}");
+        }
+    }
+    Ok(())
+}
+
 /// Runs `scenario` in a result mode that leaves the result with the tasks and adds up their
-/// summary rows; `t0` is the start of the clock (taken before this call: planning is part of the
-/// query).
+/// summary rows; `t0` is the start of the clock (taken before this call: planning and connecting to
+/// the workers are parts of the query).
 ///
 /// In datafusion-distributed 5.0.0 a task that panics ends its stream like a task that finished, so
 /// the number of summary rows is checked: a task that did not return its row is an error.
 pub async fn run_summary(ctx: &SessionContext, scenario: &Scenario, tasks: usize, t0: Instant) -> Result<SummaryTotals> {
-    let plan = distributed_plan(ctx, &scenario.result_mode_sql(), tasks).await?;
-    let totals = add_up_summary_rows(execute_stream(plan, ctx.task_ctx())?, t0).await?;
+    check_parquet_inputs(scenario)?;
+    let totals = match summary_totals(ctx, scenario, tasks, t0).await {
+        Ok(totals) => totals,
+        Err(e) => return Err(with_dead_workers(ctx, e).await),
+    };
     if totals.summary_rows != tasks {
         return exec_err!("{} of {tasks} tasks returned a summary row", totals.summary_rows);
     }
     Ok(totals)
 }
 
+async fn summary_totals(ctx: &SessionContext, scenario: &Scenario, tasks: usize, t0: Instant) -> Result<SummaryTotals> {
+    let plan = distributed_plan(ctx, &scenario.result_mode_sql(), tasks).await?;
+    add_up_summary_rows(execute_stream(plan, ctx.task_ctx())?, t0).await
+}
+
+/// `error` of a query with the addresses of the workers that no longer accept a connection: the error
+/// of a broken connection (a killed worker) does not say whose it was.
+async fn with_dead_workers(ctx: &SessionContext, error: DataFusionError) -> DataFusionError {
+    let Ok(urls) = ctx.state().config().get_distributed_worker_resolver().and_then(|workers| workers.get_urls())
+    else {
+        return error;
+    };
+    let mut dead = Vec::new();
+    for url in urls {
+        let address = (url.host_str().unwrap_or_default(), url.port().unwrap_or_default());
+        let connected = tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(address)).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            dead.push(url.as_str().trim_end_matches('/').to_string());
+        }
+    }
+    if dead.is_empty() {
+        return error;
+    }
+    error.context(format!("no connection to the workers {}", dead.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A runtime environment shared by the queries of a worker would keep the Parquet footers read by
+    /// earlier ones: a measured query would start with a warm cache.
+    #[tokio::test]
+    async fn every_task_has_its_own_runtime_environment() {
+        let shared = Arc::new(RuntimeEnv::default());
+        let session = || {
+            let builder = SessionStateBuilder::new().with_runtime_env(Arc::clone(&shared));
+            worker_session(WorkerQueryContext { builder, ..Default::default() })
+        };
+        let (first, second) = (session().await.unwrap(), session().await.unwrap());
+        assert!(!Arc::ptr_eq(first.runtime_env(), second.runtime_env()));
+        assert!(!Arc::ptr_eq(first.runtime_env(), &shared));
+    }
 
     #[test]
     fn worker_addresses_are_checked() {

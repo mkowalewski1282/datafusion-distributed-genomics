@@ -33,12 +33,13 @@ def test_overlap_count_matches_polars_bio(cluster2, parquet_dirs, parquet_expect
 
 
 def test_each_worker_got_one_task(cluster2, parquet_dirs, tmp_path):
-    r = run_client(overlap_args(parquet_dirs), client_env(cluster2.urls, tmp_path / "index"))
+    r = run_client(overlap_args(parquet_dirs), client_env(cluster2.urls, tmp_path / "index", RUST_LOG="info"))
     assert r.returncode == 0, r.stderr
     # Task k on worker k, in the order of DFD_WORKERS.
     assert cluster2.tasks() == [[(0, 2)], [(1, 2)]], cluster2.logs()
     # The index is built once, on a worker and not in the client.
     assert cluster2.index_builds() == 1, cluster2.logs()
+    assert " INFO " in r.stderr, "the client's log is empty, so it proves nothing"
     assert "index_build_ms" not in r.stderr
 
 
@@ -78,4 +79,6 @@ def test_killed_worker_fails_the_query(cluster2, large_dirs, tmp_path):
     stdout, stderr = client.communicate(timeout=60)
     assert client.returncode == 1, f"exit code {client.returncode}, stderr: {stderr}"
     assert stdout == ""
-    assert stderr.strip()
+    # The worker that is gone is named, not the one that is still there.
+    assert cluster2.urls[1] in stderr, stderr
+    assert cluster2.urls[0] not in stderr, stderr

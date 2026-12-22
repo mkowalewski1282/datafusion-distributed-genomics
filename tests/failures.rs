@@ -2,9 +2,10 @@
 
 mod support;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use datafusion_distributed_genomics::session::{coordinator_context, run_summary};
+use datafusion_distributed_genomics::handlers::IndexRoute;
+use datafusion_distributed_genomics::session::{coordinator_context, coordinator_context_with, run_summary};
 use genomics_interval_kernels::test_util::parquet_dir;
 use genomics_interval_kernels::types::ResultMode;
 
@@ -36,4 +37,23 @@ async fn panicking_task_fails_the_query() {
 async fn failing_task_fails_the_query_with_its_error() {
     let err = error_of_the_query(Failure::Error).await;
     assert!(err.contains("the disk of the worker is gone"), "{err}");
+}
+
+/// A port that accepts connections and never answers (a frozen worker, another program): the query
+/// ends with the address of that worker instead of waiting for it without a limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_worker_fails_the_query_with_its_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
+    let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", silent.local_addr().unwrap());
+    let route = IndexRoute { dial_timeout: Duration::from_secs(1) };
+    let options = options(&tmp.path().join("index"), ResultMode::Count);
+    let ctx = coordinator_context_with(vec![address.parse().unwrap()], options, route).unwrap();
+    let query = overlap(&a, &b);
+    let run = run_summary(&ctx, &query, TASKS, Instant::now());
+    let result = tokio::time::timeout(Duration::from_secs(20), run).await.expect("the query waits for a silent worker");
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains(&address) && err.contains("did not answer"), "{err}");
 }

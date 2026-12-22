@@ -5,8 +5,10 @@
 //! the same as `bench_client` of ballista-genomics.
 //!
 //! Result mode `count`: the result stays with the tasks, every task returns one row with its row
-//! count, and the client adds them up. The time runs from sending the query (planning is a part of
-//! it and happens in this process) to the last of these rows; the result is nowhere afterwards.
+//! count, and the client adds them up. The time runs from sending the query to the end of the stream
+//! of these rows; the result is nowhere afterwards. Planning (in this process), the connections to
+//! the workers and, after the last row, the metrics every worker sends when its task ends are inside
+//! the time.
 //!
 //! Exit codes: 0 - success, 1 - execution error, 2 - bad arguments or environment.
 

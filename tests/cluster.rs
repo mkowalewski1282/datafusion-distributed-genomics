@@ -9,7 +9,7 @@ use datafusion_distributed_genomics::plan_check::check_distributed;
 use datafusion_distributed_genomics::session::{coordinator_context, run_summary};
 use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::test_util::parquet_dir;
-use genomics_interval_kernels::types::{DistOp, ResultMode};
+use genomics_interval_kernels::types::ResultMode;
 
 use support::{TASKS, local_rows, options, overlap, start_workers};
 
@@ -63,7 +63,8 @@ async fn local_plan_is_rejected() {
     assert!(err.contains("not distributed"), "{err}");
 }
 
-/// The probe input is split into row ranges of Parquet files; a CSV input has no such split.
+/// The probe input is split into row ranges of Parquet files; a CSV input has no such split. A CSV
+/// file on either side is named in the error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn csv_probe_is_rejected() {
     let workers = start_workers(2).await;
@@ -73,9 +74,11 @@ async fn csv_probe_is_rejected() {
         std::fs::write(&path, "contig,pos_start,pos_end\nchr1,1,10\nchr1,5,20\n").unwrap();
         path.to_string_lossy().into_owned()
     };
-    let scenario = overlap(&csv("a.csv"), &csv("b.csv"));
+    let parquet = parquet_dir(&tmp.path().join("parquet"), 400, 1);
+    let csv = csv("input.csv");
     let ctx = coordinator_context(workers.urls(), options(tmp.path(), ResultMode::Count)).unwrap();
-    let err = run_summary(&ctx, &scenario, TASKS, std::time::Instant::now()).await.unwrap_err().to_string();
-    assert!(err.contains("needs Parquet"), "{err}");
-    assert_eq!(scenario.op, DistOp::Overlap);
+    for scenario in [overlap(&csv, &csv), overlap(&csv, &parquet), overlap(&parquet, &csv)] {
+        let err = run_summary(&ctx, &scenario, TASKS, std::time::Instant::now()).await.unwrap_err().to_string();
+        assert!(err.contains("needs Parquet") && err.contains(&csv), "{scenario:?}: {err}");
+    }
 }

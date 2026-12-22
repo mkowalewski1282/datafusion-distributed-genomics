@@ -10,6 +10,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::common::{Result, exec_err, plan_err};
@@ -66,7 +67,22 @@ pub fn scale_up_leaf(event: ScaleUpLeafNodeEvent) -> Option<Result<ScaleUpLeafNo
 /// Task k runs on worker `k mod P`. One connection attempt: a worker that does not answer is an
 /// error of the query, not a reason to put its task on another worker (two tasks on one CPU would
 /// be measured as if they had one each).
-pub struct IndexRoute;
+///
+/// datafusion-distributed waits for a connected worker without a limit; here a worker has
+/// `dial_timeout` to accept its task (decode the plan, before anything is computed).
+pub struct IndexRoute {
+    pub dial_timeout: Duration,
+}
+
+/// Generous: a worker on one CPU answers between the steps of the queries it is already running, and
+/// building an index is one such step (seconds for the largest inputs).
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Default for IndexRoute {
+    fn default() -> Self {
+        Self { dial_timeout: DIAL_TIMEOUT }
+    }
+}
 
 #[async_trait]
 impl RouteTaskHandler for IndexRoute {
@@ -77,6 +93,9 @@ impl RouteTaskHandler for IndexRoute {
             Err(e) => return Some(Err(e)),
         };
         let url = urls[event.task_key.task_number % urls.len()].clone();
-        Some(event.dialer.dial(url).await)
+        let dialed = tokio::time::timeout(self.dial_timeout, event.dialer.dial(url.clone())).await;
+        Some(dialed.unwrap_or_else(|_| {
+            exec_err!("the worker on {url} did not answer within {} s", self.dial_timeout.as_secs())
+        }))
     }
 }
