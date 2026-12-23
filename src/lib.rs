@@ -8,11 +8,13 @@
 //! codecs and the kernels are shared with ballista-genomics.
 //!
 //! Module map:
-//! - `session`    - the coordinator's session, a worker, running a query of the result modes
-//! - `handlers`   - the number of tasks, the input of every task, the worker of every task
-//! - `merge_rows` - the input rows merge must count (a missing task of its first phase)
-//! - `plan_check` - a query must run on the workers, in exactly the planned number of tasks
+//! - `session`     - the coordinator's session, a worker, running a query of the result modes
+//! - `connections` - one connection per worker, wide enough for the tasks it runs
+//! - `handlers`    - the number of tasks, the input of every task, the worker of every task
+//! - `merge_rows`  - the input rows merge must count (a missing task of its first phase)
+//! - `plan_check`  - a query must run on the workers, in exactly the planned number of tasks
 
+pub mod connections;
 pub mod handlers;
 pub mod merge_rows;
 pub mod plan_check;

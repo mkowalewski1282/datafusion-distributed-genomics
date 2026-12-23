@@ -34,6 +34,8 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
 - **One index per query.** The first task on a host builds it into a file in `BIO_INDEX_DIR`, the others
   map that file (`BIO_INDEX_MODE=shared`), or every worker builds its own (`local`). The client removes
   the file when the query ends.
+- **One connection per worker, wide enough for its tasks** (`src/connections.rs`). With the default window
+  merge never ended when four or more tasks with large partial results ran on one worker.
 - **No warm caches between queries.** Every task gets a runtime environment of its own, so a worker does
   not keep the Parquet footers read by an earlier query.
 
@@ -58,7 +60,9 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
   of a query without dying (`SIGSTOP`, a host that disappears from the network) is not detected: the client
   waits for it.
 - After a failed query in result mode `parquet` the directory may hold the files of the tasks that had
-  finished, each of them complete; the failed task and the ones stopped with it remove theirs.
+  finished, each of them complete. The failed task and the ones stopped with it remove theirs, with two
+  exceptions, which leave a file without a Parquet footer: a worker that was killed, and a task stopped
+  while its file was being created (an empty file). Do not read the directory of a failed query.
 
 ## Running
 
@@ -83,8 +87,8 @@ workers have no authentication and no TLS: listen on the loopback interface or i
 ## Differences from ballista-genomics and sail-genomics
 
 - Planning runs in the client's process, inside the measured time (in Ballista in the scheduler).
-- The last phase of merge runs in the client's process, so on one CPU more than the workers have, and it
-  may overlap in time with the first phase; in Ballista it is a task of one of the executors.
+- The last phase of merge runs in the client's process, so outside the CPUs of the workers, and it may
+  overlap in time with the first phase; in Ballista it is a task of one of the executors.
 - N is at least 2: datafusion-distributed runs a stage of a single task in the client. With one worker
   (P = 1) its two tasks are sent to it at the same time; Ballista runs its two tasks one after the other.
 - The result is not delivered to the client as a stream (no counterpart of `--result-mode stream-*`).

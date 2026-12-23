@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import random
-import subprocess
 import time
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
-from tests.cluster import CLIENT, REPO, client_env, free_port, require, run_client
+from tests.cluster import client_env, free_port, run_client
 from tests.parquet_fixture import write_parts
 
 
@@ -66,14 +67,27 @@ def large_dirs(tmp_path_factory):
     return write_parts(rows(400_000), root / "a", n_files=4), write_parts(rows(200_000), root / "b", n_files=4)
 
 
-def test_killed_worker_fails_the_query(cluster2, large_dirs, tmp_path):
-    client = subprocess.Popen(
-        [str(require(CLIENT)), *overlap_args(large_dirs)], cwd=REPO, text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=client_env(cluster2.urls, tmp_path / "index"),
-    )
+@pytest.mark.parametrize("mode", ["count", "parquet"])
+@pytest.mark.parametrize("op", ["overlap", "merge"])
+def test_killed_worker_fails_the_query(op, mode, cluster2, large_dirs, tmp_path):
+    a, b = large_dirs
+    args = ["--op", op, "--left", str(a), "--result-mode", mode]
+    if op != "merge":
+        args += ["--right", str(b)]
+    out = tmp_path / "out"
+    # The tasks write a file each; the only file of merge is written by the client.
+    files = {"part-local-0.parquet"} if op == "merge" else {"part-task-0-0.parquet", "part-task-1-0.parquet"}
+    if mode == "parquet":
+        out.mkdir()
+        args += ["--parquet-dir", str(out)]
+    client = run_client(args, client_env(cluster2.urls, tmp_path / "index"), wait=False)
+
+    def running() -> bool:
+        return bool(cluster2.tasks()[1]) if mode == "count" else {f.name for f in out.iterdir()} == files
+
     deadline = time.monotonic() + 30
-    while not cluster2.tasks()[1] and time.monotonic() < deadline:
-        time.sleep(0.01)
+    while not running() and time.monotonic() < deadline:
+        time.sleep(0.005)
     assert client.poll() is None, "the query ended before the worker was killed: use more data"
     cluster2.procs[1].kill()
     stdout, stderr = client.communicate(timeout=60)
@@ -82,3 +96,23 @@ def test_killed_worker_fails_the_query(cluster2, large_dirs, tmp_path):
     # The worker that is gone is named, not the one that is still there.
     assert cluster2.urls[1] in stderr, stderr
     assert cluster2.urls[0] not in stderr, stderr
+    if mode == "parquet":
+        # Only the killed process could not remove the file it had not finished.
+        left = files & {"part-task-1-0.parquet"}
+        deadline = time.monotonic() + 10  # the other worker stops its task after the client has the error
+        while unreadable_files(out) != left and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert unreadable_files(out) == left
+
+
+def unreadable_files(directory) -> set[str]:
+    """The names of the files without a Parquet footer."""
+    unreadable = set()
+    for path in directory.iterdir():
+        try:
+            pq.read_metadata(path)
+        except pa.ArrowInvalid:
+            unreadable.add(path.name)
+        except FileNotFoundError:  # removed in the meantime
+            pass
+    return unreadable

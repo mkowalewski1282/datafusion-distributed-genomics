@@ -3,6 +3,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion_distributed_genomics::plan_check::check_distributed;
@@ -11,7 +12,7 @@ use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::test_util::parquet_dir;
 use genomics_interval_kernels::types::ResultMode;
 
-use support::{TASKS, local_rows, merge, options, overlap, start_workers};
+use support::{TASKS, local_rows, merge, options, overlap, sorted_table, start_workers};
 
 async fn physical_plan(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
     ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap()
@@ -101,4 +102,25 @@ async fn merge_counts_every_input_row() {
     let totals = run_summary(&ctx, &scenario, TASKS, std::time::Instant::now()).await.unwrap();
     assert_eq!(totals.summary_rows, 1);
     assert_eq!(totals.rows, local_rows(&scenario, tmp.path()).await);
+}
+
+/// Every task of the stage on one worker, so on one connection. On an input sorted by position merge
+/// reads the partial results of one task after another, and the client stops reading a task whose
+/// buffer is full: what such tasks have in flight must not use up the connection, or the task whose
+/// rows merge is waiting for never sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_with_every_task_on_one_worker_ends() {
+    // About 10 MB of partial results per task, several times the window of a stream.
+    let rows = 1_000_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let scenario = merge(&sorted_table(&tmp.path().join("a"), rows));
+    let workers = start_workers(1).await;
+    let ctx = coordinator_context(workers.urls(), options(tmp.path(), ResultMode::Count)).unwrap();
+    // The default buffer is 64 MiB per task; a small one gives the same state with little data.
+    ctx.sql("SET distributed.worker_connection_buffer_budget_bytes = 65536").await.unwrap();
+    let totals = tokio::time::timeout(Duration::from_secs(40), run_summary(&ctx, &scenario, TASKS, Instant::now()))
+        .await
+        .expect("merge does not end")
+        .unwrap();
+    assert_eq!(totals.rows, rows as u64);
 }

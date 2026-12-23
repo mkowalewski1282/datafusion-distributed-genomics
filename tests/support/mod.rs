@@ -6,10 +6,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
 use datafusion::common::runtime::JoinSet;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
+use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, execute_stream};
@@ -171,6 +173,24 @@ pub fn merge(table: &str) -> Scenario {
 pub fn scenario(op: DistOp, left: &str, right: &str) -> Scenario {
     let right = (op != DistOp::Merge).then(|| right.to_string());
     Scenario { op, left: left.to_string(), right, cols: ["contig", "pos_start", "pos_end"].map(String::from) }
+}
+
+/// A Parquet directory with `rows` intervals of one contig, sorted by position and apart from each other:
+/// every one of them is a row of the result of merge.
+pub fn sorted_table(dir: &Path, rows: usize) -> String {
+    let starts = || (0..rows as i32).map(|i| i * 100);
+    let batch = RecordBatch::try_from_iter([
+        ("contig", Arc::new(StringArray::from(vec!["chr1"; rows])) as _),
+        ("pos_start", Arc::new(Int32Array::from_iter_values(starts())) as _),
+        ("pos_end", Arc::new(Int32Array::from_iter_values(starts().map(|start| start + 50))) as _),
+    ])
+    .unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(dir.join("part-0.parquet")).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    dir.to_string_lossy().into_owned()
 }
 
 /// The number of result rows of the scenario computed in this process, without the distributed

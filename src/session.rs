@@ -27,6 +27,7 @@ use genomics_interval_kernels::session::is_parquet_source;
 use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
+use crate::connections::Connections;
 use crate::handlers::{IndexRoute, desired_task_count, scale_up_leaf};
 use crate::merge_rows::ExpectMergeRows;
 use crate::plan_check::check_distributed;
@@ -87,6 +88,7 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
     let bio = SessionContext::new_with_bio(config).state();
     let state = SessionStateBuilder::new_from_existing(bio)
         .with_physical_optimizer_rule(Arc::new(ExpectMergeRows))
+        .with_distributed_channel_resolver(Connections::new(&workers, tasks))
         .with_distributed_worker_resolver(Workers(workers))
         .with_distributed_planner()
         .with_distributed_user_codec_arc(physical_codec())
