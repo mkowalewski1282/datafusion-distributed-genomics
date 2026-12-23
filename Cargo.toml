@@ -18,7 +18,7 @@ datafusion-proto = "=55.2.0"
 # A local checkout is used only through an explicit `cargo --config <file>` with a `[patch]`
 # section (README of genomics-interval-kernels), never through a committed file.
 # The same rev as in [dev-dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "b28ebeee08f1aae9cb5f69a6cbdf93dbf06a81b9", features = ["distributed"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "fc803a72c8a5f81e3398495eb75b496e026eba83", features = ["distributed"] }
 
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
@@ -36,7 +36,7 @@ tempfile = "3.27"
 tokio-stream = { version = "0.1", features = ["net"] }
 # The helpers of the unit tests (random interval batches, a Parquet directory).
 # The same rev as in [dependencies] (keep both in sync).
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "b28ebeee08f1aae9cb5f69a6cbdf93dbf06a81b9", features = ["test-util", "distributed"] }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "fc803a72c8a5f81e3398495eb75b496e026eba83", features = ["test-util", "distributed"] }
 
 # Linking DataFusion with full debug info exhausts the memory of a small development machine; the
 # tests do not need it.
