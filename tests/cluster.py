@@ -66,7 +66,8 @@ class Cluster:
                 p.wait()
 
 
-def start_cluster(log_dir: Path, workers: int) -> Cluster:
+def start_cluster(log_dir: Path, workers: int, hosts: bool = False) -> Cluster:
+    """`hosts`: every worker as if it were on a host of its own."""
     require(WORKER)
     cluster = Cluster(log_dir)
     ports = [free_port() for _ in range(workers)]
@@ -74,7 +75,7 @@ def start_cluster(log_dir: Path, workers: int) -> Cluster:
         for i, port in enumerate(ports):
             with (log_dir / f"worker_{i}.log").open("w") as log:
                 cluster.procs.append(subprocess.Popen(
-                    [str(WORKER), "--listen", f"127.0.0.1:{port}"],
+                    [str(WORKER), "--listen", f"127.0.0.1:{port}", *(["--host", f"host-{i}"] if hosts else [])],
                     cwd=log_dir, stdout=log, stderr=subprocess.STDOUT,
                 ))
             cluster.urls.append(f"http://127.0.0.1:{port}")

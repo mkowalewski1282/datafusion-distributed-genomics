@@ -8,7 +8,10 @@
 //! In mode `shared` the first task on the workers' common file system builds the index there. Here the
 //! workers may be on different hosts: one task per host writes the bytes it receives to a file that the
 //! others on that host map, and `BIO_INDEX_DIR` is a directory of each host (`index_build.rs` of
-//! genomics-interval-kernels).
+//! genomics-interval-kernels). The task that writes the file is the first one that asks; on the host of
+//! worker 0 that is usually the one of worker 0, which gets the chunks in memory, so with all workers on
+//! one host nothing goes over the network. Workers with different host names (`dfd_worker --host`) keep
+//! their files apart (`own_index_dir`): a cluster on one machine.
 //!
 //! `BroadcastExec` has no limit on what it holds: a chunk stays in the memory of the building worker
 //! until every task has read it or dropped its stream. The tasks that do not write the file drop theirs
@@ -23,6 +26,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::BroadcastExec;
 use genomics_interval_kernels::index_build::IndexBuildExec;
+use genomics_interval_kernels::index_registry::query_dir;
 use genomics_interval_kernels::indexed_probe::IndexedProbeExec;
 use genomics_interval_kernels::types::IndexMode;
 
@@ -60,4 +64,41 @@ impl PhysicalOptimizerRule for BroadcastIndex {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// The plan of a task on the host `host`: a broadcast index goes to a directory of that host inside the
+/// index directory of the query, which the client removes as a whole. In the other index modes the
+/// file belongs to all workers.
+pub fn own_index_dir(plan: Arc<dyn ExecutionPlan>, host: &str) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some(probe) = node.downcast_ref::<IndexedProbeExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let (IndexMode::Broadcast, Some(index_input)) = (probe.index_mode, &probe.index_input) else {
+            return Ok(Transformed::no(node));
+        };
+        let own = IndexedProbeExec::try_new(
+            probe.op,
+            probe.query_id,
+            probe.index_mode,
+            query_dir(&probe.index_dir, probe.query_id).join(host),
+            probe.indexed.clone(),
+            probe.indexed_cols.clone(),
+            Arc::clone(&probe.probe),
+            probe.probe_cols.clone(),
+            Arc::clone(&probe.schema),
+            Arc::clone(&probe.template),
+        )?;
+        Ok(Transformed::yes(Arc::new(own.with_index_input(Arc::clone(index_input))?)))
+    })
+    .data()
+}
+
+/// A host name becomes the name of a directory.
+pub fn check_host_name(name: String) -> std::result::Result<String, String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name.starts_with('.') || !name.chars().all(allowed) {
+        return Err(format!("--host: expected letters, digits, '-', '_' and '.', got {name:?}"));
+    }
+    Ok(name)
 }

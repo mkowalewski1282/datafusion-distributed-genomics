@@ -64,9 +64,16 @@ every worker:  NetworkBroadcastExec <-----+
 
 - It is meant for workers without a common directory. On one host, or with a shared file system, `shared`
   does the same work without sending the index.
-- One copy of the index per host, not per worker. `BroadcastExec` keeps a chunk in the memory of worker 0
-  until every task has read it or dropped its stream, without a limit, so a task that waits for the file
-  drops its stream first.
+- One copy of the index per host, not per worker. On the host of worker 0 the task of worker 0 usually
+  asks first and gets the chunks in memory; every other host gets its copy over the network.
+- `dfd_worker --host NAME` gives a worker a host name. Workers with different names on one machine keep a
+  copy each, in `BIO_INDEX_DIR/<query>/NAME`: a cluster on one machine, for tests and measurements. Without
+  names all workers of a machine share one copy, and nothing is sent when they are all on one.
+- `BroadcastExec` keeps a chunk in the memory of worker 0 until every task has read it or dropped its
+  stream, without a limit, so a task that waits for the file drops its stream first. In
+  datafusion-distributed 5.0.0 the sender does not learn of a stream dropped before it was read from (the
+  request that should tell it is stopped by the same drop); every index stream therefore starts with an
+  empty chunk that each task reads.
 - The file is opened, and with it checked to be complete, before any task probes it: a broken stream
   fails the query.
 - Merge has no index and runs the same in every mode.
