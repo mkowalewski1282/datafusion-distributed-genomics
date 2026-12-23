@@ -28,7 +28,8 @@ use genomics_interval_kernels::distributed::dist_payload::{DistOp, DistOpCodec};
 use genomics_interval_kernels::distributed::dist_udtf::DistTableFunction;
 use genomics_interval_kernels::distributed::scenario::Scenario;
 use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
-use genomics_interval_kernels::types::ResultMode;
+use genomics_interval_kernels::index_build::IndexBuildExec;
+use genomics_interval_kernels::types::{IndexMode, ResultMode};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
@@ -77,7 +78,7 @@ fn fail_second_task(event: WorkerPlanRewriteEvent<'_>, failure: Failure) -> Resu
         if !node.children().is_empty() {
             return Ok(Transformed::no(node));
         }
-        Ok(Transformed::yes(Arc::new(FailingScan { scan: node, failure }) as Arc<dyn ExecutionPlan>))
+        Ok(Transformed::yes(Arc::new(FailingScan { scan: node, batches: 1, failure }) as Arc<dyn ExecutionPlan>))
     });
     Ok(WorkerPlanRewriteEventResponse::new(plan.data()?))
 }
@@ -88,10 +89,11 @@ pub enum Failure {
     Error,
 }
 
-/// The scan of a task that gives one batch and then fails.
+/// The leaf of a task that gives its first `batches` batches and then fails.
 #[derive(Debug)]
 struct FailingScan {
     scan: Arc<dyn ExecutionPlan>,
+    batches: usize,
     failure: Failure,
 }
 
@@ -133,7 +135,7 @@ impl ExecutionPlan for FailingScan {
                 Failure::Error => exec_err!("the disk of the worker is gone"),
             }
         });
-        let batches = self.scan.execute(partition, context)?.take(1).chain(end);
+        let batches = self.scan.execute(partition, context)?.take(self.batches).chain(end);
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.scan.schema(), batches)))
     }
 }
@@ -156,10 +158,38 @@ async fn serve(n: usize, worker: impl Fn() -> Worker) -> Workers {
     Workers { urls, _servers: servers }
 }
 
+/// Workers on which building the index in index mode `broadcast` fails before its first chunk.
+pub async fn start_workers_without_index(n: usize, failure: Failure) -> Workers {
+    serve(n, || {
+        Worker::from_session_builder(move |ctx: WorkerQueryContext| async move {
+            let state = worker_session(ctx).await?;
+            let rewrite = move |event: WorkerPlanRewriteEvent<'_>| {
+                let plan = event.plan.transform_down(|node| {
+                    if !node.is::<IndexBuildExec>() {
+                        return Ok(Transformed::no(node));
+                    }
+                    let failing = FailingScan { scan: node, batches: 0, failure };
+                    Ok(Transformed::yes(Arc::new(failing) as Arc<dyn ExecutionPlan>))
+                });
+                Ok(WorkerPlanRewriteEventResponse::new(plan.data()?))
+            };
+            Ok(SessionStateBuilder::new_from_existing(state)
+                .with_distributed_worker_plan_rewrite_handler(rewrite)
+                .build())
+        })
+    })
+    .await
+}
+
 pub fn options(index_dir: &Path, mode: ResultMode) -> DistOptions {
     let mut options = DistOptions::from_lookup(|_| None).unwrap().with_result_mode(mode);
     options.index_dir = index_dir.to_path_buf();
     options
+}
+
+/// `options` in index mode `broadcast`.
+pub fn broadcast(options: DistOptions) -> DistOptions {
+    DistOptions { index_mode: IndexMode::Broadcast, ..options }
 }
 
 pub fn overlap(left: &str, right: &str) -> Scenario {

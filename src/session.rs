@@ -27,6 +27,7 @@ use genomics_interval_kernels::session::is_parquet_source;
 use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
+use crate::broadcast::BroadcastIndex;
 use crate::connections::Connections;
 use crate::handlers::{IndexRoute, desired_task_count, scale_up_leaf};
 use crate::merge_rows::ExpectMergeRows;
@@ -88,6 +89,7 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
     let bio = SessionContext::new_with_bio(config).state();
     let state = SessionStateBuilder::new_from_existing(bio)
         .with_physical_optimizer_rule(Arc::new(ExpectMergeRows))
+        .with_physical_optimizer_rule(Arc::new(BroadcastIndex))
         .with_distributed_channel_resolver(Connections::new(&workers, tasks))
         .with_distributed_worker_resolver(Workers(workers))
         .with_distributed_planner()
@@ -95,8 +97,9 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
         .with_distributed_desired_task_count_handler(desired_task_count)
         .with_distributed_scale_up_leaf_node_handler(scale_up_leaf)
         .with_distributed_route_task_handler(route)
-        // Only the summary rows and the partial results of merge cross the network, on one host:
-        // compressing them saves nothing (ballista-genomics does not compress its shuffle either).
+        // Only the summary rows, the partial results of merge and a broadcast index cross the network,
+        // on one host: compressing them saves nothing (ballista-genomics does not compress its shuffle
+        // either).
         .with_distributed_compression(None)?
         // The number of tasks is the planned one, not one chosen while the query runs.
         .with_distributed_dynamic_task_count(false)?

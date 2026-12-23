@@ -51,7 +51,8 @@ const USAGE: &str = "usage:
   dfd_bench_client --version-info
   PATH: a Parquet file or a directory of them; --right for operations other than merge.
   Default --cols: contig,pos_start,pos_end (databio-8p datasets).
-  --result-mode: full (default) - the whole result to the client; count / checksum - the row count
+  --result-mode: full (default) - the whole result to the client, for tests: a task that panics is not
+  noticed in this mode; count / checksum - the row count
   (and the checksum) of what every task computed; parquet - every task writes its part of the result
   to its own file in --parquet-dir (an existing, empty directory).
   --output: write the result of mode full to a Parquet file.
@@ -59,7 +60,8 @@ const USAGE: &str = "usage:
   --explain-analyze: write the plan with the metrics of its nodes to a file instead of measuring;
   stdout: {\"explain_bytes\": N}.
   Environment: DFD_WORKERS (http://HOST:PORT,...), BIO_TARGET_PARTITIONS (the number of tasks, >= 2,
-  default 4), BIO_INDEX_MODE (shared|local), BIO_OVERLAP_INDEX_SIDE (smaller|right), BIO_INDEX_DIR.";
+  default 4), BIO_INDEX_MODE (shared|local|broadcast), BIO_OVERLAP_INDEX_SIDE (smaller|right),
+  BIO_INDEX_DIR.";
 
 struct Query {
     scenario: Scenario,

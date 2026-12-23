@@ -2,7 +2,8 @@
 //! (`dfd_bench_client`) send it, of any number of queries, until it is stopped.
 //!
 //! Log on stderr (level `info` unless `RUST_LOG` says otherwise): `dfd_task index=K count=N` for
-//! every task, `index_build_ms=...` for every index built.
+//! every task, `index_build_ms=...` for every index built, `index_receive_ms=...` for every broadcast
+//! index written to the file of this host.
 //!
 //! No authentication and no TLS: listen on the loopback interface or in a private network.
 //!

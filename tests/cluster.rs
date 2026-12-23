@@ -5,21 +5,28 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::prelude::SessionContext;
 use datafusion_distributed_genomics::plan_check::check_distributed;
 use datafusion_distributed_genomics::session::{coordinator_context, run_summary};
 use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::test_util::parquet_dir;
-use genomics_interval_kernels::types::ResultMode;
+use genomics_interval_kernels::types::{DistOp, ResultMode};
 
-use support::{TASKS, local_rows, merge, options, overlap, sorted_table, start_workers};
+use support::{TASKS, broadcast, local_rows, merge, options, overlap, scenario, sorted_table, start_workers};
 
-async fn physical_plan(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+/// Held by every test that builds an index: `index_builds_in_process` counts the builds of the whole
+/// test process, and its tests run in parallel.
+static BUILDS_INDEXES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn physical_plan(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
     ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overlap_count_runs_on_two_workers() {
+    let _serial = BUILDS_INDEXES.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
     let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
@@ -50,6 +57,75 @@ async fn overlap_count_runs_on_two_workers() {
     // One summary row per task, one index for both.
     assert_eq!(totals.summary_rows, TASKS);
     assert_eq!(index_builds_in_process() - builds, 1);
+}
+
+/// Index mode `broadcast`: the index is built by one task of a stage of its own, and its bytes go to
+/// every task of the probe stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broadcast_index_is_built_in_a_stage_of_its_own() {
+    let _serial = BUILDS_INDEXES.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
+    let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
+    for workers in [1, 2, 3] {
+        let workers = start_workers(workers).await;
+        for op in [DistOp::Overlap, DistOp::Nearest, DistOp::Coverage, DistOp::Subtract] {
+            let scenario = scenario(op, &a, &b);
+            let options = options(&tmp.path().join("index"), ResultMode::Count);
+            let ctx = coordinator_context(workers.urls(), broadcast(options)).unwrap();
+            let plan = physical_plan(&ctx, &scenario.result_mode_sql()).await;
+            let text = displayable(plan.as_ref()).indent(false).to_string();
+            check_distributed(&plan, TASKS).unwrap_or_else(|e| panic!("{op:?}: {e}\n{text}"));
+            let nodes: Vec<&str> = text.lines().map(|line| line.trim().split(':').next().unwrap()).collect();
+            let expected = [
+                "DistributedExec", "CoalescePartitionsExec", "[Stage 2] => NetworkCoalesceExec", "ResultSinkExec",
+                "IndexedProbeExec", "DistributedLeafExec", "[Stage 1] => NetworkBroadcastExec", "BroadcastExec",
+                "IndexBuildExec",
+            ];
+            assert_eq!(nodes, expected, "{op:?}:\n{text}");
+            let sent = format!("partitions_per_consumer=1, stage_partitions={TASKS}, input_tasks=1");
+            assert!(text.contains(&sent), "{op:?}:\n{text}");
+
+            let expected = local_rows(&scenario, &tmp.path().join("local_index")).await;
+            let builds = index_builds_in_process();
+            let run = run_summary(&ctx, &scenario, TASKS, Instant::now());
+            let totals = tokio::time::timeout(Duration::from_secs(30), run).await.expect("the query does not end").unwrap();
+            assert_eq!((totals.rows, totals.summary_rows), (expected, TASKS), "{op:?}");
+            assert_eq!(index_builds_in_process() - builds, 1, "{op:?}");
+        }
+    }
+}
+
+/// Without the stage that builds the index the tasks would fail one by one; the plan is refused before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broadcast_plan_without_its_index_stage_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scenario = overlap(&parquet_dir(&tmp.path().join("a"), 400, 1), &parquet_dir(&tmp.path().join("b"), 200, 9));
+    let workers = start_workers(2).await;
+    let options = broadcast(options(tmp.path(), ResultMode::Count));
+    let state = coordinator_context(workers.urls(), options).unwrap().state();
+    let rules = state.physical_optimizers().iter().filter(|rule| rule.name() != "broadcast_index").cloned().collect();
+    let state = SessionStateBuilder::new_from_existing(state.clone()).with_physical_optimizer_rules(rules).build();
+    let plan = physical_plan(&SessionContext::new_with_state(state), &scenario.result_mode_sql()).await;
+    let err = check_distributed(&plan, TASKS).unwrap_err().to_string();
+    assert!(err.contains("expected the index"), "{err}");
+}
+
+/// Merge has no index: the mode changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_ignores_the_broadcast_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scenario = merge(&parquet_dir(&tmp.path().join("a"), 4_000, 1));
+    let workers = start_workers(2).await;
+    let options = options(tmp.path(), ResultMode::Count);
+    let mut plans = Vec::new();
+    for options in [options.clone(), broadcast(options)] {
+        let ctx = coordinator_context(workers.urls(), options).unwrap();
+        let plan = physical_plan(&ctx, &scenario.result_mode_sql()).await;
+        check_distributed(&plan, TASKS).unwrap();
+        plans.push(displayable(plan.as_ref()).indent(false).to_string());
+    }
+    assert_eq!(plans[0], plans[1]);
 }
 
 /// A plan that datafusion-distributed left local (the whole query in the client's process) must

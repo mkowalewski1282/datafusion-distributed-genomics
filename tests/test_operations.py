@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tests.cluster import client_env, run_client, start_cluster
+from tests.cluster import client_env, run_client
 from tests.parquet_fixture import FIXTURE_A, FIXTURE_B, write_parts
 from tests.results import check_full, expected, op_args, report
 from tests.support.ops import OPS
@@ -98,18 +98,3 @@ def test_paths_with_quotes_and_other_column_names(clusters, tmp_path):
     r = run_client(op_args("merge", renamed, renamed, "--cols", "Chrom,start,end", "--output", str(other)), env)
     assert r.returncode == 0, r.stderr
     assert row_multiset("merge", pl.read_parquet(other)) == row_multiset("merge", pl.read_parquet(plain))
-
-
-@pytest.fixture(scope="module")
-def clusters(tmp_path_factory):
-    """Clusters of 1, 2 and 3 workers, started when a test first asks for one."""
-    started = {}
-
-    def get(workers: int):
-        if workers not in started:
-            started[workers] = start_cluster(tmp_path_factory.mktemp(f"workers_{workers}"), workers)
-        return started[workers]
-
-    yield get
-    for cluster in started.values():
-        cluster.stop()
