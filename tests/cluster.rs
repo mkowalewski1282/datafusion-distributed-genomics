@@ -3,6 +3,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use datafusion::execution::SessionStateBuilder;
@@ -14,7 +15,10 @@ use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::test_util::parquet_dir;
 use genomics_interval_kernels::types::{DistOp, ResultMode};
 
-use support::{TASKS, broadcast, local_rows, merge, options, overlap, scenario, sorted_table, start_workers};
+use support::{
+    HeldChunks, TASKS, broadcast, local_rows, merge, options, overlap, scenario, sorted_table, start_workers,
+    start_workers_counting_chunks,
+};
 
 /// Held by every test that builds an index: `index_builds_in_process` counts the builds of the whole
 /// test process, and its tests run in parallel.
@@ -93,6 +97,27 @@ async fn broadcast_index_is_built_in_a_stage_of_its_own() {
             assert_eq!((totals.rows, totals.summary_rows), (expected, TASKS), "{op:?}");
             assert_eq!(index_builds_in_process() - builds, 1, "{op:?}");
         }
+    }
+}
+
+/// The sender keeps a chunk until every task has read it or let go of its stream. Only one task on the
+/// host reads the index, so the others have to let go in a way the sender notices, or it holds the whole
+/// index until the query ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_forgets_the_chunks_that_were_read() {
+    let _serial = BUILDS_INDEXES.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
+    let b = parquet_dir(&tmp.path().join("b"), 20_000, 9);
+    for round in 0..3 {
+        let held = Arc::new(HeldChunks::default());
+        let workers = start_workers_counting_chunks(4, Arc::clone(&held)).await;
+        let options = broadcast(options(&tmp.path().join("index"), ResultMode::Count));
+        let ctx = coordinator_context(workers.urls(), options).unwrap();
+        run_summary(&ctx, &scenario(DistOp::Nearest, &a, &b), TASKS, Instant::now()).await.unwrap();
+        let (sent, most) = (held.sent.load(Ordering::SeqCst), held.most.load(Ordering::SeqCst));
+        assert!(sent > 80, "round {round}: only {sent} chunks");
+        assert!(most < sent / 2, "round {round}: the sender held {most} of {sent} chunks");
     }
 }
 

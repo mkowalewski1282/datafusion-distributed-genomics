@@ -4,9 +4,13 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{AsArray, BinaryArray, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use datafusion::common::runtime::JoinSet;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, exec_err};
@@ -28,7 +32,7 @@ use genomics_interval_kernels::distributed::dist_payload::{DistOp, DistOpCodec};
 use genomics_interval_kernels::distributed::dist_udtf::DistTableFunction;
 use genomics_interval_kernels::distributed::scenario::Scenario;
 use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
-use genomics_interval_kernels::index_build::IndexBuildExec;
+use genomics_interval_kernels::index_build::{IndexBuildExec, index_chunk_schema};
 use genomics_interval_kernels::types::{IndexMode, ResultMode};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -179,6 +183,125 @@ pub async fn start_workers_without_index(n: usize, failure: Failure) -> Workers 
         })
     })
     .await
+}
+
+/// Workers that send a broadcast index in chunks of `CHUNK` bytes, one every few milliseconds, and count
+/// in `held` the chunks that are still in the memory of the sender.
+pub async fn start_workers_counting_chunks(n: usize, held: Arc<HeldChunks>) -> Workers {
+    serve(n, || {
+        let held = Arc::clone(&held);
+        Worker::from_session_builder(move |ctx: WorkerQueryContext| {
+            let held = Arc::clone(&held);
+            async move {
+                let state = worker_session(ctx).await?;
+                let rewrite = move |event: WorkerPlanRewriteEvent<'_>| {
+                    let plan = event.plan.transform_down(|node| {
+                        if !node.is::<IndexBuildExec>() {
+                            return Ok(Transformed::no(node));
+                        }
+                        let counted = CountedIndex { build: node, held: Arc::clone(&held) };
+                        Ok(Transformed::yes(Arc::new(counted) as Arc<dyn ExecutionPlan>))
+                    });
+                    Ok(WorkerPlanRewriteEventResponse::new(plan.data()?))
+                };
+                Ok(SessionStateBuilder::new_from_existing(state)
+                    .with_distributed_worker_plan_rewrite_handler(rewrite)
+                    .build())
+            }
+        })
+    })
+    .await
+}
+
+const CHUNK: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+pub struct HeldChunks {
+    now: AtomicUsize,
+    pub most: AtomicUsize,
+    pub sent: AtomicUsize,
+}
+
+/// The bytes of a chunk, counted as held until the last reference to them is gone.
+struct Counted(Vec<u8>, Arc<HeldChunks>);
+
+impl Counted {
+    fn batch(bytes: &[u8], held: &Arc<HeldChunks>) -> Result<RecordBatch> {
+        let now = held.now.fetch_add(1, Ordering::SeqCst) + 1;
+        held.most.fetch_max(now, Ordering::SeqCst);
+        held.sent.fetch_add(1, Ordering::SeqCst);
+        let counted = Arc::new(Counted(bytes.to_vec(), Arc::clone(held)));
+        let start = NonNull::new(counted.0.as_ptr() as *mut u8).unwrap();
+        // SAFETY: the buffer covers the bytes of `counted`, which it keeps alive.
+        let buffer = unsafe { Buffer::from_custom_allocation(start, bytes.len(), counted) };
+        let chunk = BinaryArray::try_new(OffsetBuffer::from_lengths([bytes.len()]), buffer, None)?;
+        Ok(RecordBatch::try_new(index_chunk_schema(), vec![Arc::new(chunk)])?)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct CountedIndex {
+    build: Arc<dyn ExecutionPlan>,
+    held: Arc<HeldChunks>,
+}
+
+impl DisplayAs for CountedIndex {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountedIndex")
+    }
+}
+
+impl ExecutionPlan for CountedIndex {
+    fn name(&self) -> &str {
+        "CountedIndex"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.build.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let held = Arc::clone(&self.held);
+        let chunks = self.build.execute(partition, context)?.map_ok(move |batch| {
+            let bytes = batch.column(0).as_binary::<i32>().value(0).to_vec();
+            if bytes.is_empty() {
+                return futures::stream::once(async move { Ok(batch) }).boxed();
+            }
+            let held = Arc::clone(&held);
+            let pieces: Vec<Vec<u8>> = bytes.chunks(CHUNK).map(<[u8]>::to_vec).collect();
+            futures::stream::iter(pieces)
+                .then(move |piece| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Counted::batch(&piece, &held)
+                    }
+                })
+                .boxed()
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.build.schema(), chunks.try_flatten())))
+    }
 }
 
 pub fn options(index_dir: &Path, mode: ResultMode) -> DistOptions {
