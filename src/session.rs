@@ -10,7 +10,8 @@ use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::physical_plan::{ExecutionPlan, collect, execute_stream};
 use datafusion::prelude::SessionContext;
 use datafusion_distributed::{
-    DistributedExt, DistributedGetterExt, DistributedTaskContext, SessionStateBuilderExt, Worker, WorkerQueryContext, WorkerResolver,
+    DistributedExt, DistributedGetterExt, DistributedTaskContext, SessionStateBuilderExt, Worker, WorkerPlanRewriteEvent,
+    WorkerPlanRewriteEventResponse, WorkerQueryContext, WorkerResolver,
 };
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use genomics_interval_kernels::datafusion_bio_function_ranges::{BioConfig, BioSessionExt};
@@ -27,6 +28,7 @@ use genomics_interval_kernels::session::is_parquet_source;
 use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
+use crate::broadcast::{BroadcastIndex, own_index_dir, remove_index_file};
 use crate::connections::Connections;
 use crate::handlers::{IndexRoute, desired_task_count, scale_up_leaf};
 use crate::merge_rows::ExpectMergeRows;
@@ -88,6 +90,7 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
     let bio = SessionContext::new_with_bio(config).state();
     let state = SessionStateBuilder::new_from_existing(bio)
         .with_physical_optimizer_rule(Arc::new(ExpectMergeRows))
+        .with_physical_optimizer_rule(Arc::new(BroadcastIndex))
         .with_distributed_channel_resolver(Connections::new(&workers, tasks))
         .with_distributed_worker_resolver(Workers(workers))
         .with_distributed_planner()
@@ -95,8 +98,9 @@ pub fn coordinator_context_with(workers: Vec<Url>, options: DistOptions, route: 
         .with_distributed_desired_task_count_handler(desired_task_count)
         .with_distributed_scale_up_leaf_node_handler(scale_up_leaf)
         .with_distributed_route_task_handler(route)
-        // Only the summary rows and the partial results of merge cross the network, on one host:
-        // compressing them saves nothing (ballista-genomics does not compress its shuffle either).
+        // Only the summary rows, the partial results of merge and a broadcast index cross the network,
+        // on one host: compressing them saves nothing (ballista-genomics does not compress its shuffle
+        // either).
         .with_distributed_compression(None)?
         // The number of tasks is the planned one, not one chosen while the query runs.
         .with_distributed_dynamic_task_count(false)?
@@ -119,6 +123,23 @@ pub fn worker() -> Worker {
     Worker::from_session_builder(worker_session)
 }
 
+/// A worker that receives a broadcast index into a directory of `host`, apart from workers with another
+/// host name on the same machine (`own_index_dir`).
+pub fn worker_on_host(host: String) -> Worker {
+    Worker::from_session_builder(move |ctx: WorkerQueryContext| {
+        let host = host.clone();
+        async move {
+            let state = worker_session(ctx).await?;
+            let rewrite = move |event: WorkerPlanRewriteEvent<'_>| {
+                Ok(WorkerPlanRewriteEventResponse::new(own_index_dir(event.plan, &host)?))
+            };
+            Ok(SessionStateBuilder::new_from_existing(state)
+                .with_distributed_worker_plan_rewrite_handler(rewrite)
+                .build())
+        }
+    })
+}
+
 /// The session of one task on a worker (`worker`).
 pub async fn worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
     let mut builder = ctx.builder.with_runtime_env(Arc::new(RuntimeEnv::default()));
@@ -133,7 +154,11 @@ pub async fn worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
         }
         None => config,
     };
-    Ok(builder.with_config(config).with_distributed_user_codec_arc(physical_codec()).build())
+    Ok(builder
+        .with_config(config)
+        .with_distributed_user_codec_arc(physical_codec())
+        .with_distributed_task_finished_handler(remove_index_file)
+        .build())
 }
 
 /// The plan of `sql`, checked to run on the workers in `tasks` tasks.

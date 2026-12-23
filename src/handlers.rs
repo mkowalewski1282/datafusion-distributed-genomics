@@ -22,6 +22,7 @@ use datafusion_distributed::{
     RouteTaskEventResponse, RouteTaskHandler, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse,
 };
 use genomics_interval_kernels::distributed::row_range::single_partition_scans;
+use genomics_interval_kernels::index_build::IndexBuildExec;
 
 /// The probe scan of an operation split into one scan per task; `None` for a node that is not a
 /// file scan, an error for a file scan without row ranges (a CSV input: it would otherwise be
@@ -37,8 +38,11 @@ fn probe_scans(plan: &Arc<dyn ExecutionPlan>) -> Option<Result<Vec<Arc<dyn Execu
     ))
 }
 
-/// Exactly one task per planned part of the probe input.
+/// Exactly one task per planned part of the probe input, and one for an index that is broadcast.
 pub fn desired_task_count(event: DesiredTaskCountEvent) -> Option<Result<DesiredTaskCountEventResponse>> {
+    if event.plan.is::<IndexBuildExec>() {
+        return Some(Ok(DesiredTaskCountEventResponse::exact(NonZeroUsize::MIN, 1.0)));
+    }
     let tasks = match probe_scans(event.plan)? {
         Ok(scans) => scans.len(),
         Err(e) => return Some(Err(e)),

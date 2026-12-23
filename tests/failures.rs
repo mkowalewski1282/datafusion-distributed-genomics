@@ -12,7 +12,9 @@ use datafusion_distributed_genomics::session::{coordinator_context, coordinator_
 use genomics_interval_kernels::test_util::parquet_dir;
 use genomics_interval_kernels::types::{DistOp, ResultMode};
 
-use support::{Failure, TASKS, options, overlap, scenario, start_failing_workers};
+use support::{
+    Failure, TASKS, broadcast, options, overlap, scenario, start_failing_workers, start_workers_without_index,
+};
 
 const MODES: [ResultMode; 2] = [ResultMode::Count, ResultMode::Parquet];
 
@@ -98,6 +100,30 @@ fn partial_files(dir: &Path) -> Vec<PathBuf> {
             Err(_) => false,
         })
         .collect()
+}
+
+/// The task that builds the broadcast index fails after it opened its stream. After a panic the stream
+/// ends like a complete one: the file written from it (empty here) shows that the end is missing, and no
+/// task probes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_index_build_fails_the_query() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
+    let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
+    for (failure, expected) in
+        [(Failure::Panic, "the index stream is not complete (0 bytes)"), (Failure::Error, "the disk of the worker is gone")]
+    {
+        let workers = start_workers_without_index(2, failure).await;
+        for op in [DistOp::Overlap, DistOp::Nearest, DistOp::Coverage, DistOp::Subtract] {
+            let options = broadcast(options(&tmp.path().join("index"), ResultMode::Count));
+            let ctx = coordinator_context(workers.urls(), options).unwrap();
+            let query = scenario(op, &a, &b);
+            let run = run_summary(&ctx, &query, TASKS, Instant::now());
+            let result = tokio::time::timeout(Duration::from_secs(20), run).await.expect("the query does not end");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected), "{op:?} after {failure:?}: {err}");
+        }
+    }
 }
 
 /// A port that accepts connections and never answers (a frozen worker, another program): the query

@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from tests.cluster import client_env, run_client, start_cluster
+from tests.cluster import client_env, run_client
 from tests.parquet_fixture import FIXTURE_A, FIXTURE_B, write_parts
 from tests.results import check_full, expected, op_args, report
 from tests.support.ops import OPS
@@ -62,7 +62,8 @@ def test_index_options(mode, side, clusters, parquet_dirs, parquet_expected, tmp
     check_full("overlap", r, out, parquet_expected["overlap"])
 
 
-def test_two_clients_share_the_workers(clusters, parquet_dirs, parquet_expected, tmp_path):
+@pytest.mark.parametrize("mode", ["shared", "broadcast"])
+def test_two_clients_share_the_workers(mode, clusters, parquet_dirs, parquet_expected, tmp_path):
     """Two queries at the same time on the same workers: an index and a result of its own for each."""
     a, b = parquet_dirs
     cluster = clusters(2)
@@ -71,7 +72,7 @@ def test_two_clients_share_the_workers(clusters, parquet_dirs, parquet_expected,
     def start(name: str, round_: int) -> tuple[subprocess.Popen, object]:
         out = tmp_path / f"{name}{round_}.parquet"
         args = op_args("overlap", a, b) if name == "ab" else op_args("coverage", b, a)
-        env = client_env(cluster.urls, tmp_path / "index", tasks=4)
+        env = client_env(cluster.urls, tmp_path / "index", tasks=4, BIO_INDEX_MODE=mode)
         return run_client([*args, "--output", str(out)], env, wait=False), out
 
     for round_ in range(4):
@@ -98,18 +99,3 @@ def test_paths_with_quotes_and_other_column_names(clusters, tmp_path):
     r = run_client(op_args("merge", renamed, renamed, "--cols", "Chrom,start,end", "--output", str(other)), env)
     assert r.returncode == 0, r.stderr
     assert row_multiset("merge", pl.read_parquet(other)) == row_multiset("merge", pl.read_parquet(plain))
-
-
-@pytest.fixture(scope="module")
-def clusters(tmp_path_factory):
-    """Clusters of 1, 2 and 3 workers, started when a test first asks for one."""
-    started = {}
-
-    def get(workers: int):
-        if workers not in started:
-            started[workers] = start_cluster(tmp_path_factory.mktemp(f"workers_{workers}"), workers)
-        return started[workers]
-
-    yield get
-    for cluster in started.values():
-        cluster.stop()

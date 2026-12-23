@@ -4,7 +4,6 @@ what happens when a worker is missing or dies."""
 from __future__ import annotations
 
 import json
-import random
 import time
 
 import pyarrow as pa
@@ -12,7 +11,6 @@ import pyarrow.parquet as pq
 import pytest
 
 from tests.cluster import client_env, free_port, run_client
-from tests.parquet_fixture import write_parts
 
 
 def overlap_args(dirs) -> list[str]:
@@ -52,19 +50,6 @@ def test_unreachable_worker_fails_with_its_address(cluster2, parquet_dirs, tmp_p
     assert time.monotonic() - started < 30
     assert missing in r.stderr
     assert r.stdout == ""
-
-
-@pytest.fixture(scope="session")
-def large_dirs(tmp_path_factory):
-    """Enough work for a worker to be killed in the middle of a query."""
-    root = tmp_path_factory.mktemp("large")
-    rng = random.Random(7)
-
-    def rows(n: int) -> list[tuple[str, int, int]]:
-        starts = (rng.randrange(20_000_000) for _ in range(n))
-        return [(f"chr{rng.randrange(1, 6)}", s, s + rng.randrange(1, 5_000)) for s in starts]
-
-    return write_parts(rows(400_000), root / "a", n_files=4), write_parts(rows(200_000), root / "b", n_files=4)
 
 
 @pytest.mark.parametrize("mode", ["count", "parquet"])

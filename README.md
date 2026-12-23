@@ -31,9 +31,8 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
   range is one task of one partition, on worker `k mod P`. The defaults of datafusion-distributed (the
   number of tasks from the size of the files, several partitions per task, a random first worker) are not
   used.
-- **One index per query.** The first task on a host builds it into a file in `BIO_INDEX_DIR`, the others
-  map that file (`BIO_INDEX_MODE=shared`), or every worker builds its own (`local`). The client removes
-  the file when the query ends.
+- **One index per query**, or one per worker, by `BIO_INDEX_MODE` ([below](#where-the-index-comes-from)).
+  The client removes the index file when the query ends.
 - **One connection per worker, wide enough for its tasks** (`src/connections.rs`). With the default window
   merge never ended when four or more tasks with large partial results ran on one worker.
 - **No warm caches between queries.** Every task gets a runtime environment of its own, so a worker does
@@ -44,6 +43,48 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
 | overlap | the smaller one (`BIO_OVERLAP_INDEX_SIDE=smaller`) or df2 (`right`) | the other one | on the workers |
 | nearest, coverage, subtract | df2 | df1 | on the workers |
 | merge | - | the table | one task in the client |
+
+## Where the index comes from
+
+| `BIO_INDEX_MODE` | The index is built | The others get it from | `BIO_INDEX_DIR` |
+|---|---|---|---|
+| `shared` (default) | once, by the first task that asks for it | the file it wrote, mapped into memory | one directory for all workers |
+| `broadcast` | once, by a task of its own on worker 0 | the network: one task per host writes the bytes to a file, the others on that host map it | a directory of each host |
+| `local` | by every worker | - | not used |
+
+In mode `broadcast` the plan has one more stage below the one that probes (`src/broadcast.rs`):
+
+```
+worker 0:  IndexBuildExec (1 task) -> BroadcastExec
+                                          |  the index file in chunks of 4 MiB
+every worker:  NetworkBroadcastExec <-----+
+               IndexedProbeExec (N tasks): the first task on the host writes the file, the rest drop
+                                           their streams and map it
+```
+
+- It is meant for workers on several hosts. On one host `shared` does the same work without sending the
+  index; with several hosts `shared` does not work, not even in a directory on a shared file system (the
+  lock that lets one task build the index needs a local one).
+- The input files must be there for every worker, under the same paths: every worker reads its part of the
+  probe input, and worker 0 the indexed input. Only the index is sent.
+- One copy of the index per host, not per worker. On the host of worker 0 the task of worker 0 usually
+  asks first and gets the chunks in memory; every other host gets its copy over the network.
+- `dfd_worker --host NAME` gives a worker a host name. Workers with different names on one machine keep a
+  copy each, in `BIO_INDEX_DIR/<query>/NAME`: a cluster on one machine, for tests and measurements. Without
+  names all workers of a machine share one copy, and with all of them on one machine usually nothing goes
+  over the network.
+- Memory of worker 0: while other hosts receive the index it may hold the whole serialized index once more,
+  next to the one in the file. `BroadcastExec` takes the chunks as fast as they are built, without a limit,
+  and keeps each until every task has read it or dropped its stream. So a task that waits for the file drops
+  its stream first. In
+  datafusion-distributed 5.0.0 the sender does not learn of a stream dropped before it was read from (the
+  request that should tell it is stopped by the same drop); every index stream therefore starts with an
+  empty chunk that each task reads.
+- The file is opened, and with it checked to be complete, before any task probes it: a broken stream
+  fails the query.
+- Merge has no index and runs the same in every mode.
+- The workers remove the index file of a query when the query ends, on every host and also when the client
+  was killed. (In mode `shared` the client removes it.)
 
 ## No partial result without an error
 
@@ -60,9 +101,9 @@ Merge has two phases: `PartialMergeExec` on the workers, then `SortPreservingMer
   of a query without dying (`SIGSTOP`, a host that disappears from the network) is not detected: the client
   waits for it.
 - After a failed query in result mode `parquet` the directory may hold the files of the tasks that had
-  finished, each of them complete. The failed task and the ones stopped with it remove theirs, with two
-  exceptions, which leave a file without a Parquet footer: a worker that was killed, and a task stopped
-  while its file was being created (an empty file). Do not read the directory of a failed query.
+  finished, each of them complete. The failed task and the ones stopped with it remove theirs; only a
+  worker that was killed leaves a file without a Parquet footer. Do not read the directory of a failed
+  query.
 
 ## Running
 
@@ -81,7 +122,8 @@ DFD_WORKERS=http://127.0.0.1:9001,http://127.0.0.1:9002 BIO_TARGET_PARTITIONS=2 
 one JSON line; `--explain-analyze FILE` writes the plan with the metrics of its nodes instead.
 
 Limits: the input is a Parquet file or a directory of them (a CSV input is an error); the index
-directory and `--parquet-dir` are paths every worker can use (on one host: any local directory). The
+directory (in mode `shared`) and `--parquet-dir` are paths every worker can use (on one host: any local
+directory). The
 workers have no authentication and no TLS: listen on the loopback interface or in a private network.
 
 ## Differences from ballista-genomics and sail-genomics

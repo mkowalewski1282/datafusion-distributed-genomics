@@ -1,6 +1,7 @@
 """Shared test configuration."""
 
 import os
+import random
 
 # Without this, every polars-bio import in the tests waits ~270 s for an X server from DISPLAY
 # (matplotlib backend selection). Set before importing anything that loads polars-bio; child
@@ -54,3 +55,35 @@ def cluster2(tmp_path):
     cluster = start_cluster(log_dir, workers=2)
     yield cluster
     cluster.stop()
+
+
+@pytest.fixture(scope="module")
+def clusters(tmp_path_factory):
+    """Clusters of 1, 2 and 3 workers, started when a test first asks for one."""
+    from tests.cluster import start_cluster
+
+    started = {}
+
+    def get(workers: int):
+        if workers not in started:
+            started[workers] = start_cluster(tmp_path_factory.mktemp(f"workers_{workers}"), workers)
+        return started[workers]
+
+    yield get
+    for cluster in started.values():
+        cluster.stop()
+
+
+@pytest.fixture(scope="session")
+def large_dirs(tmp_path_factory):
+    """Enough work for a worker to be killed in the middle of a query."""
+    from tests.parquet_fixture import write_parts
+
+    root = tmp_path_factory.mktemp("large")
+    rng = random.Random(7)
+
+    def rows(n: int) -> list[tuple[str, int, int]]:
+        starts = (rng.randrange(20_000_000) for _ in range(n))
+        return [(f"chr{rng.randrange(1, 6)}", s, s + rng.randrange(1, 5_000)) for s in starts]
+
+    return write_parts(rows(400_000), root / "a", n_files=4), write_parts(rows(200_000), root / "b", n_files=4)
