@@ -96,15 +96,24 @@ async fn broadcast_index_is_built_in_a_stage_of_its_own() {
             let totals = tokio::time::timeout(Duration::from_secs(30), run).await.expect("the query does not end").unwrap();
             assert_eq!((totals.rows, totals.summary_rows), (expected, TASKS), "{op:?}");
             assert_eq!(index_builds_in_process() - builds, 1, "{op:?}");
+            // Removed by the workers: the client can reach only the directories of its own host, and here
+            // it does not remove any (`dfd_bench_client` does).
+            let index_dir = tmp.path().join("index");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while std::fs::read_dir(&index_dir).unwrap().next().is_some() {
+                assert!(Instant::now() < deadline, "{op:?}: the index is still in {}", index_dir.display());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
 }
 
 /// The sender keeps a chunk until every task has read it or let go of its stream. Only one task on the
 /// host reads the index, so the others have to let go in a way the sender notices, or it holds the whole
-/// index until the query ends.
+/// index until the query ends. (The chunks are sent more slowly than they are read: with a faster sender
+/// the ones not read yet add up.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sender_forgets_the_chunks_that_were_read() {
+async fn sender_notices_the_tasks_that_let_go() {
     let _serial = BUILDS_INDEXES.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);

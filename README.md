@@ -62,23 +62,29 @@ every worker:  NetworkBroadcastExec <-----+
                                            their streams and map it
 ```
 
-- It is meant for workers without a common directory. On one host, or with a shared file system, `shared`
-  does the same work without sending the index.
+- It is meant for workers on several hosts. On one host `shared` does the same work without sending the
+  index; with several hosts `shared` does not work, not even in a directory on a shared file system (the
+  lock that lets one task build the index needs a local one).
+- The input files must be there for every worker, under the same paths: every worker reads its part of the
+  probe input, and worker 0 the indexed input. Only the index is sent.
 - One copy of the index per host, not per worker. On the host of worker 0 the task of worker 0 usually
   asks first and gets the chunks in memory; every other host gets its copy over the network.
 - `dfd_worker --host NAME` gives a worker a host name. Workers with different names on one machine keep a
   copy each, in `BIO_INDEX_DIR/<query>/NAME`: a cluster on one machine, for tests and measurements. Without
-  names all workers of a machine share one copy, and nothing is sent when they are all on one.
-- `BroadcastExec` keeps a chunk in the memory of worker 0 until every task has read it or dropped its
-  stream, without a limit, so a task that waits for the file drops its stream first. In
+  names all workers of a machine share one copy, and with all of them on one machine usually nothing goes
+  over the network.
+- Memory of worker 0: while other hosts receive the index it may hold the whole serialized index once more,
+  next to the one in the file. `BroadcastExec` takes the chunks as fast as they are built, without a limit,
+  and keeps each until every task has read it or dropped its stream. So a task that waits for the file drops
+  its stream first. In
   datafusion-distributed 5.0.0 the sender does not learn of a stream dropped before it was read from (the
   request that should tell it is stopped by the same drop); every index stream therefore starts with an
   empty chunk that each task reads.
 - The file is opened, and with it checked to be complete, before any task probes it: a broken stream
   fails the query.
 - Merge has no index and runs the same in every mode.
-- The client removes the index directory of the query on its own host. On other hosts it stays: empty
-  `BIO_INDEX_DIR` there between queries.
+- The workers remove the index file of a query when the query ends, on every host and also when the client
+  was killed. (In mode `shared` the client removes it.)
 
 ## No partial result without an error
 

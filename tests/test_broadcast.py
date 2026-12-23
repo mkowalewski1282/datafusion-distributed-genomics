@@ -149,6 +149,25 @@ def test_killed_host_fails_the_query(killed, hosts3, large_dirs, tmp_path):
     assert hosts3.urls[killed] in stderr, stderr
 
 
+def test_workers_remove_the_index_of_a_client_that_is_gone(hosts3, large_dirs, tmp_path):
+    """The client removes the index directory at its end; a killed one cannot, nor one on another host."""
+    a, b = large_dirs
+    env = broadcast_env(hosts3, tmp_path, tasks=3)
+    client = run_client(op_args("overlap", a, b, "--result-mode", "count"), env, wait=False)
+    deadline = time.monotonic() + 30
+    while len(received(hosts3)) < 3 and time.monotonic() < deadline:
+        time.sleep(0.002)
+    assert client.poll() is None, "too late: use more data"
+    index = tmp_path / "index"
+    assert len(list(index.rglob("index.arrow"))) == 3
+    client.kill()
+    client.communicate(timeout=10)
+    deadline = time.monotonic() + 20
+    while list(index.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert list(index.iterdir()) == []
+
+
 @pytest.mark.parametrize("name", ["", "..", "a/b", "a b"])
 def test_host_name_is_checked(name):
     """It becomes the name of a directory."""

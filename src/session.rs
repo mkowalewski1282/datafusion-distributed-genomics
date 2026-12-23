@@ -28,7 +28,7 @@ use genomics_interval_kernels::session::is_parquet_source;
 use genomics_interval_kernels::task_label::TaskLabel;
 use url::Url;
 
-use crate::broadcast::{BroadcastIndex, own_index_dir};
+use crate::broadcast::{BroadcastIndex, own_index_dir, remove_index_file};
 use crate::connections::Connections;
 use crate::handlers::{IndexRoute, desired_task_count, scale_up_leaf};
 use crate::merge_rows::ExpectMergeRows;
@@ -154,7 +154,11 @@ pub async fn worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
         }
         None => config,
     };
-    Ok(builder.with_config(config).with_distributed_user_codec_arc(physical_codec()).build())
+    Ok(builder
+        .with_config(config)
+        .with_distributed_user_codec_arc(physical_codec())
+        .with_distributed_task_finished_handler(remove_index_file)
+        .build())
 }
 
 /// The plan of `sql`, checked to run on the workers in `tasks` tasks.

@@ -62,7 +62,8 @@ def test_index_options(mode, side, clusters, parquet_dirs, parquet_expected, tmp
     check_full("overlap", r, out, parquet_expected["overlap"])
 
 
-def test_two_clients_share_the_workers(clusters, parquet_dirs, parquet_expected, tmp_path):
+@pytest.mark.parametrize("mode", ["shared", "broadcast"])
+def test_two_clients_share_the_workers(mode, clusters, parquet_dirs, parquet_expected, tmp_path):
     """Two queries at the same time on the same workers: an index and a result of its own for each."""
     a, b = parquet_dirs
     cluster = clusters(2)
@@ -71,7 +72,7 @@ def test_two_clients_share_the_workers(clusters, parquet_dirs, parquet_expected,
     def start(name: str, round_: int) -> tuple[subprocess.Popen, object]:
         out = tmp_path / f"{name}{round_}.parquet"
         args = op_args("overlap", a, b) if name == "ab" else op_args("coverage", b, a)
-        env = client_env(cluster.urls, tmp_path / "index", tasks=4)
+        env = client_env(cluster.urls, tmp_path / "index", tasks=4, BIO_INDEX_MODE=mode)
         return run_client([*args, "--output", str(out)], env, wait=False), out
 
     for round_ in range(4):

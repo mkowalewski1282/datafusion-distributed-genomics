@@ -162,7 +162,8 @@ async fn serve(n: usize, worker: impl Fn() -> Worker) -> Workers {
     Workers { urls, _servers: servers }
 }
 
-/// Workers on which building the index in index mode `broadcast` fails before its first chunk.
+/// Workers on which building the index in index mode `broadcast` fails: after the empty chunk that opens
+/// the stream, before the first one with data.
 pub async fn start_workers_without_index(n: usize, failure: Failure) -> Workers {
     serve(n, || {
         Worker::from_session_builder(move |ctx: WorkerQueryContext| async move {
@@ -172,7 +173,7 @@ pub async fn start_workers_without_index(n: usize, failure: Failure) -> Workers 
                     if !node.is::<IndexBuildExec>() {
                         return Ok(Transformed::no(node));
                     }
-                    let failing = FailingScan { scan: node, batches: 0, failure };
+                    let failing = FailingScan { scan: node, batches: 1, failure };
                     Ok(Transformed::yes(Arc::new(failing) as Arc<dyn ExecutionPlan>))
                 });
                 Ok(WorkerPlanRewriteEventResponse::new(plan.data()?))
@@ -294,7 +295,7 @@ impl ExecutionPlan for CountedIndex {
                 .then(move |piece| {
                     let held = Arc::clone(&held);
                     async move {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                         Counted::batch(&piece, &held)
                     }
                 })

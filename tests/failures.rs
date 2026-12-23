@@ -102,15 +102,16 @@ fn partial_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The task that builds the broadcast index fails. After a panic its stream ends like a complete one:
-/// the file written from it shows that the end is missing, and no task probes it.
+/// The task that builds the broadcast index fails after it opened its stream. After a panic the stream
+/// ends like a complete one: the file written from it (empty here) shows that the end is missing, and no
+/// task probes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_index_build_fails_the_query() {
     let tmp = tempfile::tempdir().unwrap();
     let a = parquet_dir(&tmp.path().join("a"), 4_000, 1);
     let b = parquet_dir(&tmp.path().join("b"), 2_000, 9);
     for (failure, expected) in
-        [(Failure::Panic, "the index stream is not complete"), (Failure::Error, "the disk of the worker is gone")]
+        [(Failure::Panic, "the index stream is not complete (0 bytes)"), (Failure::Error, "the disk of the worker is gone")]
     {
         let workers = start_workers_without_index(2, failure).await;
         for op in [DistOp::Overlap, DistOp::Nearest, DistOp::Coverage, DistOp::Subtract] {
